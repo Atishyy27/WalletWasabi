@@ -49,4 +49,21 @@
 	<ItemGroup>
 		<RuntimeHostConfigurationOption Include="System.Globalization.Invariant" Value="true" />
 	</ItemGroup>
+
+	<!-- A running Tor locks tor.exe in the output. Skip copying it when it is already the same binary. -->
+	<Target Name="SkipUnchangedTor" BeforeTargets="_CopyOutOfDateSourceItemsToOutputDirectory" Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+		<ItemGroup>
+			<_Tor Include="@(_SourceItemsToCopyToOutputDirectory)" Condition="'%(Filename)%(Extension)' == 'tor.exe' And Exists('$(OutDir)%(TargetPath)')" />
+		</ItemGroup>
+		<GetFileHash Files="@(_Tor)" Condition="'@(_Tor)' != ''">
+			<Output TaskParameter="Hash" PropertyName="SourceTorHash" />
+		</GetFileHash>
+		<GetFileHash Files="@(_Tor->'$(OutDir)%(TargetPath)')" Condition="'@(_Tor)' != ''">
+			<Output TaskParameter="Hash" PropertyName="OutputTorHash" />
+		</GetFileHash>
+		<ItemGroup Condition="'@(_Tor)' != '' And '$(SourceTorHash)' == '$(OutputTorHash)'">
+			<FileWrites Include="@(_Tor->'$(OutDir)%(TargetPath)')" />
+			<_SourceItemsToCopyToOutputDirectory Remove="@(_Tor)" />
+		</ItemGroup>
+	</Target>
 </Project>
