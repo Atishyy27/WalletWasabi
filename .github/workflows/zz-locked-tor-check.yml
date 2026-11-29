@@ -1,0 +1,78 @@
+name: locked-tor-check
+on:
+  push:
+    branches: [ci-14362-v3]
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed, baseline]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: baseline takes the build file without the change
+        if: matrix.variant == 'baseline'
+        shell: pwsh
+        run: git checkout HEAD~2 -- WalletWasabi.Fluent.Desktop/WalletWasabi.Fluent.Desktop.csproj
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: (a) normal build passes
+        shell: pwsh
+        run: |
+          dotnet build WalletWasabi.Fluent.Desktop -c Debug
+          if ($LASTEXITCODE -ne 0) { throw "FAIL (a): normal build failed" }
+          "PASS (a)"
+      - name: start the bundled tor from the output, then touch the source tor as a pull would
+        shell: pwsh
+        run: |
+          $tor = Get-ChildItem WalletWasabi.Fluent.Desktop/bin -Recurse -Filter tor.exe | Select-Object -First 1
+          if (-not $tor) { throw "tor.exe not found in the output" }
+          "TOR_OUT=$($tor.FullName)" | Out-File $env:GITHUB_ENV -Append
+          Start-Process -FilePath $tor.FullName -ArgumentList '--SocksPort','0' -WindowStyle Hidden
+          Start-Sleep 5
+          if (-not (Get-Process tor -ErrorAction SilentlyContinue)) { throw "tor did not start" }
+          (Get-Item "WalletWasabi/BundledApps/Binaries/win-x64/Tor/tor.exe").LastWriteTime = Get-Date
+      - name: (b) rebuild with the same tor running
+        shell: pwsh
+        run: |
+          dotnet build WalletWasabi.Fluent.Desktop -c Debug 2>&1 | Tee-Object build-b.log
+          $code = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          $locked = Select-String -Path build-b.log -Pattern "MSB3021|MSB3026|MSB3027|being used by another process"
+          if ('${{ matrix.variant }}' -eq 'baseline') {
+            if (-not $locked) { throw "FAIL control: without the change the rebuild did not hit the lock" }
+            "PASS control: without the change the rebuild hits the lock (exit $code)"
+          } else {
+            if ($code -ne 0) { throw "FAIL (b): build failed while the same tor was running" }
+            if ($locked) { throw "FAIL (b): locked-file message in the log" }
+            "PASS (b)"
+          }
+          exit 0
+      - name: (c) changed source tor with tor running fails on the locked copy
+        if: matrix.variant == 'fixed'
+        shell: pwsh
+        run: |
+          [System.IO.File]::AppendAllText((Resolve-Path "WalletWasabi/BundledApps/Binaries/win-x64/Tor/tor.exe"), "x")
+          dotnet build WalletWasabi.Fluent.Desktop -c Debug 2>&1 | Tee-Object build-c.log
+          $code = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($code -eq 0) { throw "FAIL (c): build passed with a different tor running" }
+          if (-not (Select-String -Path build-c.log -Pattern "MSB3021|MSB3027|being used by another process")) { throw "FAIL (c): failed, but not on the locked tor copy" }
+          "PASS (c): failed on the locked copy as expected"
+          exit 0
+      - name: (d) stop tor, rebuild copies the new tor
+        if: matrix.variant == 'fixed'
+        shell: pwsh
+        run: |
+          Get-Process tor | Stop-Process -Force
+          Start-Sleep 2
+          dotnet build WalletWasabi.Fluent.Desktop -c Debug
+          if ($LASTEXITCODE -ne 0) { throw "FAIL (d): build failed after stopping tor" }
+          $a = (Get-FileHash "WalletWasabi/BundledApps/Binaries/win-x64/Tor/tor.exe").Hash
+          $b = (Get-FileHash $env:TOR_OUT).Hash
+          if ($a -ne $b) { throw "FAIL (d): output tor.exe was not updated" }
+          "PASS (d)"
